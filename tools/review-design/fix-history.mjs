@@ -7,7 +7,8 @@ const HELP = `Usage: node tools/review-design/fix-history.mjs <path>
 Prints each landing commit that changed <path>, newest first. A landing commit is a commit on
 the first-parent line of origin/HEAD: a merge commit or a squash commit of a pull request, or a
 commit pushed directly. The script reads origin/HEAD as of the last fetch. If origin/HEAD is not
-set, the script uses HEAD. It reads the whole line.
+set, the script uses HEAD. It reads the whole line, or up to the shallow boundary in a
+shallow clone.
 
   <path>  Path of a file or a folder, from the repo root. It can be a deleted path.
   --help  Print this text.
@@ -28,7 +29,8 @@ Exit codes:
      The script prints the error and nothing on stdout.
   2  The clone is shallow, so earlier commits on the first-parent line are missing.
      The first line says "not read in full", and the output keeps any landing commits before
-     the shallow boundary.
+     the shallow boundary. When no commit is listed and <path> is not in the boundary tree,
+     stderr notes the missing path. Run \`git fetch --unshallow\` to read the whole line.
 
 Example:
   node tools/review-design/fix-history.mjs .agents/skills/review-design/SKILL.md
@@ -64,14 +66,10 @@ function shallowBoundary(root, ref) {
   if (isShallow === undefined) return undefined;
   if (isShallow.trim() !== 'true') return null;
 
-  const list = git(['-C', root, 'rev-list', '--first-parent', '--parents', ref]);
-  if (list === undefined) return undefined;
-  const rows = list.trim().split('\n').filter(Boolean);
-  if (rows.length === 0) return null;
-
-  const last = rows.at(-1).split(' ');
-  const oldest = last[0];
-  if (last.length > 1) return null;
+  const oldestOut = git(['-C', root, 'rev-list', '--first-parent', '--max-parents=0', ref]);
+  if (oldestOut === undefined) return undefined;
+  const oldest = oldestOut.trim().split('\n')[0];
+  if (!oldest) return null;
 
   // Git strips parents from a shallow boundary in rev-list and diffs it against the empty tree,
   // while its raw commit object still holds its parent headers.
@@ -82,7 +80,7 @@ function shallowBoundary(root, ref) {
 
   const short = git(['-C', root, 'rev-parse', '--short', oldest]);
   if (short === undefined) return undefined;
-  return { hash: oldest, short: short.trim(), onlyBoundary: rows.length === 1 };
+  return { hash: oldest, short: short.trim() };
 }
 
 function main(args) {
@@ -103,24 +101,27 @@ function main(args) {
   const boundary = shallowBoundary(root, ref);
   if (boundary === undefined) return;
 
-  let log = '';
-  if (!boundary?.onlyBoundary) {
-    const range = boundary ? `${boundary.hash}..${ref}` : ref;
-    // --first-parent keeps only the landing commits, and --diff-merges=first-parent gives a merge commit
-    // the diff against its first parent. Without them, Git leaves out a merge commit whose <path>
-    // matches one of its parents. Without quotePath=false, Git quotes paths with non-ASCII characters.
-    log = git([
-      '-C', root, '-c', 'core.quotePath=false',
-      'log', '--no-color', '--first-parent', '--diff-merges=first-parent',
-      '--format=%h %s', '--numstat', range, '--', path,
-    ]);
-    if (log === undefined) return;
-  }
+  const range = boundary ? `${boundary.hash}..${ref}` : ref;
+  // --first-parent keeps only the landing commits, and --diff-merges=first-parent gives a merge commit
+  // the diff against its first parent. Without them, Git leaves out a merge commit whose <path>
+  // matches one of its parents. Without quotePath=false, Git quotes paths with non-ASCII characters.
+  const log = git([
+    '-C', root, '-c', 'core.quotePath=false',
+    'log', '--no-color', '--first-parent', '--diff-merges=first-parent',
+    '--format=%h %s', '--numstat', range, '--', path,
+  ]);
+  if (log === undefined) return;
 
   if (boundary) {
     process.stdout.write(
       `--- first-parent line: ${ref}, not read in full: shallow clone stops at ${boundary.short}\n${log}`,
     );
+    const treeRef = path === '.' ? `${boundary.hash}^{tree}` : `${boundary.hash}:${path}`;
+    if (log.trim() === '' && run(['-C', root, 'cat-file', '-e', treeRef]).status !== 0) {
+      process.stderr.write(
+        `${path} is not in the shallow clone. Check the path, or run "git fetch --unshallow": the path can be deleted before the boundary.\n`,
+      );
+    }
     process.exitCode = 2;
     return;
   }

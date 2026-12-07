@@ -248,6 +248,14 @@ test('a depth-1 shallow clone reports incomplete history with exit 2 and does no
     result.stdout,
     `--- first-parent line: HEAD, not read in full: shallow clone stops at ${boundary}\n`,
   );
+
+  const missing = run(shallow1, 'src/missing.txt');
+  assert.equal(missing.status, 2, missing.stderr);
+  assert.equal(
+    missing.stdout,
+    `--- first-parent line: HEAD, not read in full: shallow clone stops at ${boundary}\n`,
+  );
+  assert.match(missing.stderr, /src\/missing\.txt is not in the shallow clone\. Check the path, or run "git fetch --unshallow"/);
 });
 
 test('a deeper shallow clone keeps commits before the boundary, excludes the boundary, and exits with 2', () => {
