@@ -14,6 +14,8 @@ set, the script uses HEAD. It reads the whole line.
 
 Output:
   The first line "--- first-parent line: <ref>" names the ref that the script read.
+  In a shallow clone, the line ends with ", not read in full: shallow clone stops at <hash>",
+  and the script lists only the landing commits before that boundary commit.
   Then, for each landing commit, a line "<hash> <subject>", then one --numstat line for each
   changed file under <path>: "<added> <deleted> <file>". For a merge commit, the --numstat lines
   are the diff against its first parent, so they hold all changes of its pull request.
@@ -21,9 +23,12 @@ Output:
   squash commit names its pull request, for example "(#12)".
 
 Exit codes:
-  0  At least one landing commit changed <path>.
-  1  Wrong input: no landing commit changed <path>, a wrong argument, or no Git repo.
+  0  At least one landing commit changed <path>, and the script read the whole first-parent line.
+  1  Wrong input: no landing commit changed <path> in a complete history, a wrong argument, or no Git repo.
      The script prints the error and nothing on stdout.
+  2  The clone is shallow, so earlier commits on the first-parent line are missing.
+     The first line says "not read in full", and the output keeps any landing commits before
+     the shallow boundary.
 
 Example:
   node tools/review-design/fix-history.mjs .agents/skills/review-design/SKILL.md
@@ -52,6 +57,34 @@ function git(args) {
   return result.stdout;
 }
 
+// Returns the shallow boundary on ref's first-parent line, null if the line reaches a root commit,
+// or undefined after reporting a Git error.
+function shallowBoundary(root, ref) {
+  const isShallow = git(['-C', root, 'rev-parse', '--is-shallow-repository']);
+  if (isShallow === undefined) return undefined;
+  if (isShallow.trim() !== 'true') return null;
+
+  const list = git(['-C', root, 'rev-list', '--first-parent', '--parents', ref]);
+  if (list === undefined) return undefined;
+  const rows = list.trim().split('\n').filter(Boolean);
+  if (rows.length === 0) return null;
+
+  const last = rows.at(-1).split(' ');
+  const oldest = last[0];
+  if (last.length > 1) return null;
+
+  // Git strips parents from a shallow boundary in rev-list and diffs it against the empty tree,
+  // while its raw commit object still holds its parent headers.
+  const raw = git(['-C', root, 'cat-file', 'commit', oldest]);
+  if (raw === undefined) return undefined;
+  const headers = raw.replace(/\r/g, '').split('\n\n')[0];
+  if (!/^parent [0-9a-f]+$/m.test(headers)) return null;
+
+  const short = git(['-C', root, 'rev-parse', '--short', oldest]);
+  if (short === undefined) return undefined;
+  return { hash: oldest, short: short.trim(), onlyBoundary: rows.length === 1 };
+}
+
 function main(args) {
   if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
     process.stdout.write(HELP);
@@ -67,15 +100,30 @@ function main(args) {
   const root = top.trim();
   // symbolic-ref exits with 1 when origin/HEAD is not set.
   const ref = run(['-C', root, 'symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD']).stdout?.trim() || 'HEAD';
-  // --first-parent keeps only the landing commits, and --diff-merges=first-parent gives a merge commit
-  // the diff against its first parent. Without them, Git leaves out a merge commit whose <path>
-  // matches one of its parents. Without quotePath=false, Git quotes paths with non-ASCII characters.
-  const log = git([
-    '-C', root, '-c', 'core.quotePath=false',
-    'log', '--no-color', '--first-parent', '--diff-merges=first-parent',
-    '--format=%h %s', '--numstat', ref, '--', path,
-  ]);
-  if (log === undefined) return;
+  const boundary = shallowBoundary(root, ref);
+  if (boundary === undefined) return;
+
+  let log = '';
+  if (!boundary?.onlyBoundary) {
+    const range = boundary ? `${boundary.hash}..${ref}` : ref;
+    // --first-parent keeps only the landing commits, and --diff-merges=first-parent gives a merge commit
+    // the diff against its first parent. Without them, Git leaves out a merge commit whose <path>
+    // matches one of its parents. Without quotePath=false, Git quotes paths with non-ASCII characters.
+    log = git([
+      '-C', root, '-c', 'core.quotePath=false',
+      'log', '--no-color', '--first-parent', '--diff-merges=first-parent',
+      '--format=%h %s', '--numstat', range, '--', path,
+    ]);
+    if (log === undefined) return;
+  }
+
+  if (boundary) {
+    process.stdout.write(
+      `--- first-parent line: ${ref}, not read in full: shallow clone stops at ${boundary.short}\n${log}`,
+    );
+    process.exitCode = 2;
+    return;
+  }
   if (log.trim() === '') {
     fail(`No landing commit on ${ref} changed ${path}. Check the path. It starts at the repo root.`);
     return;
