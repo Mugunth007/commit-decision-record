@@ -7,16 +7,16 @@ const HELP = `Usage: node tools/review-design/fix-history.mjs <path>
 Prints each landing commit that changed <path>, newest first. A landing commit is a commit on
 the first-parent line of origin/HEAD: a merge commit or a squash commit of a pull request, or a
 commit pushed directly. The script reads origin/HEAD as of the last fetch. If origin/HEAD is not
-set, the script uses HEAD. It reads the whole line, or up to the shallow boundary in a
-shallow clone.
+set, the script uses HEAD. It reads the first-parent line up to its root or a shallow boundary.
 
   <path>  Path of a file or a folder, from the repo root. It can be a deleted path.
   --help  Print this text.
 
 Output:
   The first line "--- first-parent line: <ref>" names the ref that the script read.
-  In a shallow clone, the line ends with ", not read in full: shallow clone stops at <hash>",
-  and the script lists only the landing commits before that boundary commit.
+  When the first-parent line stops at a shallow boundary, the first line ends with
+  ", not read in full: shallow clone stops at <hash>", and the script lists only the landing
+  commits newer than that boundary commit.
   Then, for each landing commit, a line "<hash> <subject>", then one --numstat line for each
   changed file under <path>: "<added> <deleted> <file>". For a merge commit, the --numstat lines
   are the diff against its first parent, so they hold all changes of its pull request.
@@ -27,10 +27,11 @@ Exit codes:
   0  At least one landing commit changed <path>, and the script read the whole first-parent line.
   1  Wrong input: no landing commit changed <path> in a complete history, a wrong argument, or no Git repo.
      The script prints the error and nothing on stdout.
-  2  The clone is shallow, so earlier commits on the first-parent line are missing.
-     The first line says "not read in full", and the output keeps any landing commits before
-     the shallow boundary. When no commit is listed and <path> is not in the boundary tree,
-     stderr notes the missing path. Run \`git fetch --unshallow\` to read the whole line.
+  2  The first-parent line stops at a shallow boundary, so older commits on the line are
+     missing. The first line says "not read in full", and the output keeps any landing commits
+     newer than the boundary. When no commit is listed and <path> is not in the boundary tree,
+     stderr notes the missing path. To read the whole line, fetch the full history from the
+     remote, for example \`git fetch --unshallow origin\`.
 
 Example:
   node tools/review-design/fix-history.mjs .agents/skills/review-design/SKILL.md
@@ -69,7 +70,6 @@ function shallowBoundary(root, ref) {
   const oldestOut = git(['-C', root, 'rev-list', '--first-parent', '--max-parents=0', ref]);
   if (oldestOut === undefined) return undefined;
   const oldest = oldestOut.trim().split('\n')[0];
-  if (!oldest) return null;
 
   // Git strips parents from a shallow boundary in rev-list and diffs it against the empty tree,
   // while its raw commit object still holds its parent headers.
@@ -119,7 +119,7 @@ function main(args) {
     const treeRef = path === '.' ? `${boundary.hash}^{tree}` : `${boundary.hash}:${path}`;
     if (log.trim() === '' && run(['-C', root, 'cat-file', '-e', treeRef]).status !== 0) {
       process.stderr.write(
-        `${path} is not in the shallow clone. Check the path, or run "git fetch --unshallow": the path can be deleted before the boundary.\n`,
+        `${path} is not in the shallow clone. Check the path, or fetch the full history from the remote, for example "git fetch --unshallow origin". The path may have been deleted before the boundary.\n`,
       );
     }
     process.exitCode = 2;
